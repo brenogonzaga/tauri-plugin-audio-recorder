@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.affex.audio_recorder"
+    namespace = "com.audio_recorder"
     compileSdk = 36
 
     defaultConfig {

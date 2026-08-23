@@ -1,4 +1,4 @@
-package io.affex.audiorecorder
+package com.audiorecorder
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -27,7 +27,7 @@ class AudioRecorderInstrumentedTest {
     @Test
     fun packageName_isCorrect() {
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("io.affex.audiorecorder.test", appContext.packageName)
+        assertEquals("com.audiorecorder.test", appContext.packageName)
     }
     
     /**

@@ -1,4 +1,4 @@
-package io.affex.audiorecorder
+package com.audiorecorder
 
 import org.junit.Test
 import org.junit.Assert.*

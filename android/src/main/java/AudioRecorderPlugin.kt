@@ -1,4 +1,4 @@
-package io.affex.audio_recorder
+package com.audio_recorder
 
 import android.Manifest
 import android.app.Activity
