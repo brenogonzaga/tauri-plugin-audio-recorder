@@ -9,12 +9,21 @@ import {
   getDevices,
   checkPermission,
   requestPermission,
+  onStateChange,
+  onProgress,
+  onFinished,
+  onError,
+  isAudioRecorderError,
   type RecordingStatus,
   type RecordingResult,
   type AudioDevice,
   type AudioQuality,
   type PermissionResponse,
 } from "tauri-plugin-audio-recorder-api";
+
+/** Rejected commands carry `{ code, message }`; anything else is unexpected. */
+const errText = (err: unknown) =>
+  isAudioRecorderError(err) ? err.message : String(err);
 import "./App.css";
 
 function App() {
@@ -26,7 +35,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [peak, setPeak] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -37,39 +46,39 @@ function App() {
   useEffect(() => {
     loadDevices();
     checkPerm();
+    getStatus().then(setStatus).catch(() => {});
+
+    // The plugin pushes every transition, so there is nothing to poll.
+    const subscriptions = Promise.all([
+      onStateChange((next) => {
+        setStatus(next);
+        if (next.state !== "recording") setPeak(0);
+      }),
+      onProgress((progress) => {
+        setStatus((current) =>
+          current ? { ...current, durationMs: progress.durationMs } : current,
+        );
+        setPeak(progress.peak);
+      }),
+      // Also fires when `maxDuration` ends the recording on its own, so the
+      // file is never lost even though nobody called stopRecording().
+      onFinished((finished) => {
+        setResult(finished);
+        setPeak(0);
+      }),
+      onError((err) => setError(err.message)),
+    ]);
+
     return () => {
-      if (pollingRef.current) clearInterval(pollingRef.current);
+      subscriptions.then((unlisten) => unlisten.forEach((fn) => fn()));
     };
   }, []);
-
-  const startPolling = () => {
-    if (pollingRef.current) return;
-    pollingRef.current = setInterval(async () => {
-      try {
-        const s = await getStatus();
-        setStatus(s);
-        if (s.state === "idle" && pollingRef.current) {
-          clearInterval(pollingRef.current);
-          pollingRef.current = null;
-        }
-      } catch {
-        // ignore polling errors
-      }
-    }, 100);
-  };
-
-  const stopPolling = () => {
-    if (pollingRef.current) {
-      clearInterval(pollingRef.current);
-      pollingRef.current = null;
-    }
-  };
 
   const checkPerm = async () => {
     try {
       setPermission(await checkPermission());
     } catch (err) {
-      setError(`Failed to check permission: ${err}`);
+      setError(`Failed to check permission: ${errText(err)}`);
     }
   };
 
@@ -82,7 +91,7 @@ function App() {
         setTimeout(() => setSuccess(null), 3000);
       }
     } catch (err) {
-      setError(`Failed to request permission: ${err}`);
+      setError(`Failed to request permission: ${errText(err)}`);
     }
   };
 
@@ -93,7 +102,7 @@ function App() {
       const res = await getDevices();
       setDevices(res.devices);
     } catch (err) {
-      setError(`Failed to load devices: ${err}`);
+      setError(`Failed to load devices: ${errText(err)}`);
     } finally {
       setLoading(false);
     }
@@ -109,16 +118,17 @@ function App() {
         quality,
         format: "wav",
         maxDuration: 0,
+        // Drives the timer and the level meter below.
+        progressInterval: 100,
       });
-      startPolling();
       setSuccess("Recording started!");
       setTimeout(() => setSuccess(null), 2000);
     } catch (err) {
-      const msg = String(err);
-      if (msg.includes("permission")) {
-        setError(`Permission required: ${err}`);
+      if (isAudioRecorderError(err) && err.code === "PERMISSION_DENIED") {
+        setError(`Permission required: ${err.message}`);
+        checkPerm();
       } else {
-        setError(`Failed to start recording: ${err}`);
+        setError(`Failed to start recording: ${errText(err)}`);
       }
     }
   };
@@ -126,14 +136,12 @@ function App() {
   const handleStopRecording = async () => {
     setError(null);
     try {
-      stopPolling();
       const res = await stopRecording();
       setResult(res);
-      setStatus(null);
       setSuccess("Recording saved!");
       setTimeout(() => setSuccess(null), 2000);
     } catch (err) {
-      setError(`Failed to stop recording: ${err}`);
+      setError(`Failed to stop recording: ${errText(err)}`);
     }
   };
 
@@ -141,9 +149,8 @@ function App() {
     setError(null);
     try {
       await pauseRecording();
-      setStatus(await getStatus());
     } catch (err) {
-      setError(`Failed to pause: ${err}`);
+      setError(`Failed to pause: ${errText(err)}`);
     }
   };
 
@@ -151,9 +158,8 @@ function App() {
     setError(null);
     try {
       await resumeRecording();
-      setStatus(await getStatus());
     } catch (err) {
-      setError(`Failed to resume: ${err}`);
+      setError(`Failed to resume: ${errText(err)}`);
     }
   };
 
@@ -212,7 +218,7 @@ function App() {
       await audio.play();
       setIsPlaying(true);
     } catch (err) {
-      setError(`Failed to start playback: ${err}`);
+      setError(`Failed to start playback: ${errText(err)}`);
       setIsPlaying(false);
     }
   };
@@ -347,11 +353,12 @@ function App() {
             </span>
 
             {(isRecording || isPaused) && (
-              <div className="rec-progress">
+              <div className="rec-progress" title="Input level">
                 <div
                   className={`rec-progress-fill ${
                     isPaused ? "rec-progress-fill--paused" : "rec-progress-fill--recording"
                   }`}
+                  style={{ width: isPaused ? "100%" : `${Math.round(peak * 100)}%` }}
                 />
               </div>
             )}

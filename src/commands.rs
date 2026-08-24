@@ -1,8 +1,26 @@
 use tauri::{command, AppHandle, Runtime};
 
+use crate::error::Error;
 use crate::models::*;
 use crate::AudioRecorderExt;
 use crate::Result;
+
+/// Runs a recorder call on a blocking-friendly thread.
+///
+/// Every operation here is synchronous — it talks to an audio device, waits
+/// on the recording thread, or touches the filesystem. Running that directly
+/// in an `async` command would park a runtime worker for the duration and, on
+/// a wedged driver, take the app's IPC down with it.
+async fn blocking<R, T, F>(app: AppHandle<R>, work: F) -> Result<T>
+where
+    R: Runtime,
+    T: Send + 'static,
+    F: FnOnce(&crate::AudioRecorder<R>) -> Result<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || work(app.audio_recorder()))
+        .await
+        .map_err(|e| Error::Recording(format!("Command did not complete: {e}")))?
+}
 
 /// Start audio recording
 #[command]
@@ -10,37 +28,37 @@ pub(crate) async fn start_recording<R: Runtime>(
     app: AppHandle<R>,
     config: RecordingConfig,
 ) -> Result<()> {
-    app.audio_recorder().start_recording(config)
+    blocking(app, move |recorder| recorder.start_recording(config)).await
 }
 
 /// Stop audio recording and get the result
 #[command]
 pub(crate) async fn stop_recording<R: Runtime>(app: AppHandle<R>) -> Result<RecordingResult> {
-    app.audio_recorder().stop_recording()
+    blocking(app, |recorder| recorder.stop_recording()).await
 }
 
 /// Pause audio recording
 #[command]
 pub(crate) async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<()> {
-    app.audio_recorder().pause_recording()
+    blocking(app, |recorder| recorder.pause_recording()).await
 }
 
 /// Resume audio recording
 #[command]
 pub(crate) async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<()> {
-    app.audio_recorder().resume_recording()
+    blocking(app, |recorder| recorder.resume_recording()).await
 }
 
 /// Get current recording status
 #[command]
 pub(crate) async fn get_status<R: Runtime>(app: AppHandle<R>) -> Result<RecordingStatus> {
-    app.audio_recorder().get_status()
+    blocking(app, |recorder| recorder.get_status()).await
 }
 
 /// List available audio input devices
 #[command]
 pub(crate) async fn get_devices<R: Runtime>(app: AppHandle<R>) -> Result<AudioDevicesResponse> {
-    app.audio_recorder().get_devices()
+    blocking(app, |recorder| recorder.get_devices()).await
 }
 
 /// List the input channels of an audio device
@@ -49,17 +67,17 @@ pub(crate) async fn get_channels<R: Runtime>(
     app: AppHandle<R>,
     device_id: Option<String>,
 ) -> Result<AudioChannelsResponse> {
-    app.audio_recorder().get_channels(device_id)
+    blocking(app, move |recorder| recorder.get_channels(device_id)).await
 }
 
 /// Check microphone permission status
 #[command]
 pub(crate) async fn check_permission<R: Runtime>(app: AppHandle<R>) -> Result<PermissionStatus> {
-    app.audio_recorder().check_permission()
+    blocking(app, |recorder| recorder.check_permission()).await
 }
 
 /// Request microphone permission
 #[command]
 pub(crate) async fn request_permission<R: Runtime>(app: AppHandle<R>) -> Result<PermissionStatus> {
-    app.audio_recorder().request_permission()
+    blocking(app, |recorder| recorder.request_permission()).await
 }

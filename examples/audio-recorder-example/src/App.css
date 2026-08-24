@@ -370,30 +370,22 @@ body {
   overflow: hidden;
 }
 
+/* Input level meter, driven by the plugin's `progress` events. */
 .rec-progress-fill {
   height: 100%;
+  min-width: 2px;
   border-radius: 9999px;
-  transition: background 0.2s;
+  transition:
+    width 0.1s linear,
+    background 0.2s;
 }
 
 .rec-progress-fill--recording {
   background: #dc2626;
-  animation: indeterminate 1.4s ease-in-out infinite;
-  width: 40% !important;
 }
 
 .rec-progress-fill--paused {
   background: #d97706;
-  width: 100% !important;
-}
-
-@keyframes indeterminate {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(350%);
-  }
 }
 
 .rec-actions {

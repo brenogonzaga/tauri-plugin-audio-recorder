@@ -65,21 +65,22 @@ pub struct RecordingConfig {
     /// Desktop only; ignored on mobile.
     #[serde(default)]
     pub channel_id: Option<String>,
+    /// How often, in milliseconds, to emit a `progress` event carrying the
+    /// current duration and input level (0 = never, the default). Values
+    /// below 50ms are clamped to 50ms so a fast UI cannot flood the IPC
+    /// channel.
+    #[serde(default)]
+    pub progress_interval: u32,
 }
 
 /// Recording state
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordingState {
+    #[default]
     Idle,
     Recording,
     Paused,
-}
-
-impl Default for RecordingState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 /// Recording status response
@@ -108,6 +109,18 @@ pub struct RecordingResult {
     pub sample_rate: u32,
     /// Number of channels
     pub channels: u16,
+}
+
+/// Periodic recording progress, emitted while a recording is active when
+/// `RecordingConfig::progress_interval` is non-zero.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingProgress {
+    /// Audio recorded so far, in milliseconds.
+    pub duration_ms: u64,
+    /// Loudest sample since the previous progress event, normalized to
+    /// `0.0..=1.0`. Reads `0.0` while paused.
+    pub peak: f32,
 }
 
 /// Audio input device

@@ -12,6 +12,8 @@ mod mobile;
 
 mod commands;
 mod error;
+#[cfg(desktop)]
+mod mic_permission;
 mod models;
 mod paths;
 

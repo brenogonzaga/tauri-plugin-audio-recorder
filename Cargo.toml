@@ -25,5 +25,12 @@ log = "0.4"
 cpal = "0.15"
 hound = "3.5"
 
+# macOS gates the microphone behind TCC; querying and requesting that status
+# is Objective-C only. Two small crates instead of the full AVFoundation
+# bindings, since this is three selectors.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+
 [build-dependencies]
 tauri-plugin = { version = "2.5.2", features = ["build"] }

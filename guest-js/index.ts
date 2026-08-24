@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { addPluginListener, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // Note: input `format` is currently limited to "wav".
 // On mobile, the native recorder still outputs M4A/AAC due to platform APIs.
@@ -26,6 +27,12 @@ export interface RecordingConfig {
    * the requested channel.
    */
   channelId?: string;
+  /**
+   * How often, in milliseconds, to emit {@link onProgress} events with the
+   * current duration and input level. `0` (the default) disables them.
+   * Values below 50ms are clamped to 50ms.
+   */
+  progressInterval?: number;
 }
 
 export type RecordingState = "idle" | "recording" | "paused";
@@ -43,6 +50,64 @@ export interface RecordingResult {
   channels: number;
   /** File size in bytes */
   fileSize: number;
+}
+
+/** Duration and input level while a recording is running. */
+export interface RecordingProgress {
+  durationMs: number;
+  /**
+   * Loudest sample since the previous progress event, normalized to `0..1`.
+   * Reads `0` while paused.
+   */
+  peak: number;
+}
+
+/**
+ * Machine-readable tag on a rejected command, and on {@link onError} events.
+ * Match on this instead of the message text.
+ */
+export type AudioRecorderErrorCode =
+  | "IO_ERROR"
+  | "RECORDING_ERROR"
+  | "CAPTURE_FAILED"
+  | "PERMISSION_DENIED"
+  | "NOT_RECORDING"
+  | "ALREADY_RECORDING"
+  | "DEVICE_NOT_FOUND"
+  | "INVALID_CHANNEL"
+  | "UNSUPPORTED_FORMAT"
+  | "INVALID_PATH"
+  | "PLUGIN_ERROR";
+
+export interface AudioRecorderError {
+  code: AudioRecorderErrorCode;
+  message: string;
+}
+
+/**
+ * Narrows a caught value to a structured plugin error.
+ *
+ * ```ts
+ * try {
+ *   await startRecording({ outputPath: "note" });
+ * } catch (err) {
+ *   if (isAudioRecorderError(err) && err.code === "PERMISSION_DENIED") {
+ *     showMicrophoneHelp();
+ *   } else {
+ *     throw err;
+ *   }
+ * }
+ * ```
+ */
+export function isAudioRecorderError(
+  value: unknown,
+): value is AudioRecorderError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AudioRecorderError).code === "string" &&
+    typeof (value as AudioRecorderError).message === "string"
+  );
 }
 
 export interface PermissionResponse {
@@ -76,6 +141,13 @@ export async function startRecording(config: RecordingConfig): Promise<void> {
   await invoke("plugin:audio-recorder|start_recording", { config });
 }
 
+/**
+ * Stops the recording and returns its metadata.
+ *
+ * If a `maxDuration` limit already ended the recording, this returns that
+ * recording's result — the file is not lost just because the plugin stopped
+ * itself. Subscribe to {@link onFinished} to be told the moment it happens.
+ */
 export async function stopRecording(): Promise<RecordingResult> {
   return await invoke("plugin:audio-recorder|stop_recording");
 }
@@ -102,7 +174,8 @@ export async function checkPermission(): Promise<PermissionResponse> {
 
 /**
  * Request microphone permission from the user.
- * On Android, this will show a permission dialog and wait for the user's response.
+ * On Android and iOS this shows the system dialog and waits for the answer;
+ * on macOS it does the same when the user has not been asked yet.
  * @returns Permission status after the user responds
  */
 export async function requestPermission(): Promise<PermissionResponse> {
@@ -120,10 +193,81 @@ export async function getDevices(): Promise<DevicesResponse> {
 /**
  * Get the input channels of an audio device.
  * @param deviceId Device to inspect, from `getDevices()`. Defaults to the system default input device.
- * @returns List of available channels
+ * @returns List of available channels. Always empty on mobile, which records
+ * the active audio route rather than a selectable channel.
  */
 export async function getChannels(
   deviceId?: string,
 ): Promise<ChannelsResponse> {
   return await invoke("plugin:audio-recorder|get_channels", { deviceId });
+}
+
+/** Fires on every `idle` / `recording` / `paused` transition. */
+export async function onStateChange(
+  handler: (status: RecordingStatus) => void,
+): Promise<UnlistenFn> {
+  return listenOnBoth<RecordingStatus>("stateChange", handler);
+}
+
+/**
+ * Fires when a recording ends — including when it ends on its own because
+ * `maxDuration` was reached, which is the only way to learn the file path of
+ * an auto-stopped recording as it happens.
+ */
+export async function onFinished(
+  handler: (result: RecordingResult) => void,
+): Promise<UnlistenFn> {
+  return listenOnBoth<RecordingResult>("finished", handler);
+}
+
+/**
+ * Fires roughly every `progressInterval` milliseconds while recording, when
+ * `RecordingConfig.progressInterval` is set. Use it instead of polling
+ * {@link getStatus}.
+ */
+export async function onProgress(
+  handler: (progress: RecordingProgress) => void,
+): Promise<UnlistenFn> {
+  return listenOnBoth<RecordingProgress>("progress", handler);
+}
+
+/**
+ * Fires when a recording fails outside of a command call — a microphone
+ * unplugged mid-take, a disk that filled up, an auto-stop that could not
+ * finalize the file.
+ */
+export async function onError(
+  handler: (error: AudioRecorderError) => void,
+): Promise<UnlistenFn> {
+  return listenOnBoth<AudioRecorderError>("error", handler);
+}
+
+/**
+ * Mobile delivers plugin events through a channel (`addPluginListener`);
+ * desktop emits them as app-level events. Subscribing to both keeps a
+ * single call site working on every platform.
+ *
+ * Only one of the two exists per platform — `register_listener` is an
+ * Android/iOS command, so on desktop that subscription is expected to fail
+ * and must not take the whole call down with it.
+ */
+async function listenOnBoth<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  const pluginListener = await addPluginListener<T>(
+    "audio-recorder",
+    event,
+    handler,
+  ).catch(() => null);
+  const unlisten = await listen<T>(
+    `plugin:audio-recorder:${event}`,
+    (received) => {
+      handler(received.payload);
+    },
+  );
+  return () => {
+    unlisten();
+    void pluginListener?.unregister();
+  };
 }

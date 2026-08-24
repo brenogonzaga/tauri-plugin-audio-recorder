@@ -17,7 +17,9 @@ let package = Package(
             targets: ["tauri-plugin-audio-recorder"]),
     ],
     dependencies: [
-        .package(name: "Tauri", path: "../.tauri/tauri-api")
+        .package(name: "Tauri", path: "../.tauri/tauri-api"),
+        // Framework-free logic, split out so `swift test` can cover it.
+        .package(name: "AudioRecorderCore", path: "Core"),
     ],
     targets: [
         // Targets are the basic building blocks of a package. A target can define a module or a test suite.
@@ -25,7 +27,8 @@ let package = Package(
         .target(
             name: "tauri-plugin-audio-recorder",
             dependencies: [
-                .byName(name: "Tauri")
+                .byName(name: "Tauri"),
+                .product(name: "AudioRecorderCore", package: "AudioRecorderCore"),
             ],
             path: "Sources",
             resources: [

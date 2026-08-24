@@ -11,6 +11,12 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // `AVCaptureDevice`, used to read and request microphone permission.
+    // A system framework, always present, and only linked where it exists.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+    }
+
     tauri_plugin::Builder::new(COMMANDS)
         .android_path("android")
         .ios_path("ios")
