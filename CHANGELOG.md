@@ -5,11 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - 2026-08-22
+## [0.2.0] - 2026-12-18
 
 ### Added
 
+- **Events.** `onStateChange`, `onProgress`, `onFinished` and `onError` replace polling `getStatus()` in a loop. `onProgress` carries both the current duration and the input level (`peak`, `0..1`), gated behind the new `RecordingConfig.progressInterval` (milliseconds, `0` = off).
+- **Structured errors.** Rejected commands now resolve to `{ code, message }` instead of a bare string, with the same code vocabulary on desktop, iOS and Android. New `isAudioRecorderError()` type guard.
+- **macOS microphone permission.** `checkPermission()` / `requestPermission()` now query and request the real TCC status instead of always answering "granted". `startRecording()` rejects with `PERMISSION_DENIED` when access was refused, rather than recording a file of pure silence. Requesting without `NSMicrophoneUsageDescription` in the bundle is refused with an explanation — asking for it without the key makes the system terminate the app.
 - `getChannels(deviceId?)` and `channelId` field in `RecordingConfig` to record a single channel of a multi-channel input instead of the whole stream ([#4](https://github.com/brenogonzaga/tauri-plugin-audio-recorder/pull/4))
+
+### Changed
+
+- **Desktop: WAV encoding moved off the audio callback.** The realtime callback used to take a mutex and write to the file directly; it now hands recycled buffers to a writer thread, so disk stalls cause no dropouts and buffers stop being allocated per callback.
+- The `max_duration` watcher is cancellable: a stopped recording no longer leaves a thread parked for the full limit.
+- Mobile logging trimmed from roughly sixty statements per command to the events that matter.
+- Test suites replaced. The Android and iOS suites asserted properties of literals declared inside the tests themselves and never touched the plugin — and the iOS target was not even declared in `Package.swift`, so it never ran. Recording logic now lives in `AudioRecorderSpec.kt` and the new `ios/Core` SwiftPM package, where JVM and Swift tests cover it, and `tests/microphone.rs` records from every real input device on demand.
 
 ### Removed
 
@@ -17,6 +27,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`maxDuration` silently threw the recording away.** When the limit fired, the `RecordingResult` was discarded and `outputPath` cleared on all three platforms: `stopRecording()` then rejected with "not recording" and the app had no way to find the file, since the plugin rewrites the path (temp directory on desktop, cache directory on mobile, extension appended). The result is now delivered on `onFinished` and held for the next `stopRecording()` call.
+- **iOS: `maxDuration` never fired at all.** The auto-stop used `Timer.scheduledTimer`, which attaches to the current thread's run loop — and Tauri dispatches plugin commands on a GCD queue that has none. The recording ran forever. Replaced with a dispatch timer that a pause suspends and a resume re-arms with whatever is left.
+- **Desktop: `durationMs` counted paused time.** Duration came from wall-clock elapsed time since the stream opened, so recording 5s, pausing 10s and recording 5s more reported ~20s for a 10s file — and disagreed with mobile, which subtracted the pause. Duration is now derived from the samples that actually reached the file.
+- **Desktop: write and device failures were ignored.** `write_sample` errors were discarded (`let _ = …`) and stream errors only logged, so a full disk, a recording past the 4 GB a WAV can describe (its header silently wraps around), or a microphone unplugged mid-take produced a truncated file and a successful-looking `stopRecording()`. Each of them now ends the recording by itself, emits `onError` and rejects the next `stopRecording()` with `CAPTURE_FAILED`, naming the partial file, which stays readable.
+- **Blocking commands.** All nine commands were `async fn` bodies running synchronous audio and filesystem work directly on the async runtime, and waited on the recording thread with an unbounded `recv()`. They now run on `spawn_blocking` with a timeout. On Android, `MediaRecorder.prepare()/start()/stop()` ran on the UI thread (an ANR risk) and now run on a dedicated worker.
+- **Desktop: `unwrap()` on poisoned mutexes and the system clock.** A single panic elsewhere would make every later command panic inside the IPC handler; a pre-1970 clock could panic in path resolution. Both are ordinary errors now.
+- **iOS: mangled file names.** `outputPath` was cleaned with `replacingOccurrences(of: ".wav", …)`, which strips the substring anywhere — `meeting.wave` became `meetinge`, and two different `outputPath`s could collide on one file. Only a real trailing extension is removed now.
+- **iOS: `record()` failures ignored.** The boolean result of `record()` was discarded in both `startRecording` and `resumeRecording`, so a session taken by another app left the plugin reporting an active recording that produced nothing.
+- **iOS: interruption handler raced the commands.** Audio-session notifications mutated pause state from an arbitrary thread while commands mutated it from Tauri's queue. All state and every AVFoundation call now live on the main queue, which is also what gets delegate callbacks delivered.
+- **Android: `startRecording()` prompted for permission and threw the answer away.** It called `ActivityCompat.requestPermissions` directly, which routes the result to `Activity.onRequestPermissionsResult` — somewhere Tauri never forwards — so granting the dialog did nothing and the call had already rejected. It now rejects with `PERMISSION_DENIED` and leaves prompting to `requestPermission()`.
+- **`getDevices()` returned mock data on mobile.** Android answered with a hardcoded "Default Microphone" and iOS with the single current route. They now enumerate `AudioManager.getDevices(GET_DEVICES_INPUTS)` and `AVAudioSession.availableInputs`.
+- **Desktop event subscriptions.** `addPluginListener` only exists on Android and iOS; subscribing on desktop would have rejected. Subscriptions now fall back cleanly, so one call site works everywhere.
+- **`pauseRecording()` / `resumeRecording()` disagreed across platforms** — mobile rejected a redundant pause while desktop accepted it. Both are idempotent now.
+- A device advertising a 0-channel input configuration can no longer be selected as a fallback (it would have divided by zero when picking channels).
+- **Mobile: no event was ever delivered.** `register_listener` and `remove_listener` were missing from the plugin's permissions, so Tauri refused every subscription and the rejection was swallowed on the JavaScript side. Both are now part of `audio-recorder:default`.
+- **iOS: `quality: "low"` never recorded.** AAC at 16 kHz mono tops out at 48 kbps, and the plugin asked for 128 kbps. The low preset now encodes at 32 kbps on both mobile platforms.
+- **iOS: phantom failures.** An audio interruption while nothing was recording reported `CAPTURE_FAILED`, and two overlapping `startRecording()` calls could both go through.
+- **`maxDuration` counted paused time** on desktop and Android. It now limits the recorded audio on every platform.
+- **Desktop: `low` quality could not be combined with `channelId`**, and a sample rate the device lacks made it fall back to an arbitrary configuration. Negotiation now picks the closest supported rate, and the sample format comes from the negotiated stream instead of the device default.
+- **Desktop: closing a recording could deadlock** when the audio backend held on to its callback.
+- **Desktop: a crash lost the whole file.** The WAV header is now refreshed as the recording goes, so what was captured stays playable. A rejected `startRecording()` also no longer truncates a file that already exists at that path.
+- **Android: `canRequest` was `false` before the first prompt**, so apps that trust it never asked. `canRequest` now means "a prompt can still be shown" everywhere, and is `false` once access is granted.
+- **Android: a recording interrupted by the activity being destroyed was unplayable**, because the MPEG-4 index was never written.
+- **Mobile: `durationMs` drifted from the file.** It is now read from the finished file instead of a wall clock.
+- **iOS: release builds could fail to link with Xcode 27**, which hides `@_cdecl` symbols that are not `public`.
 - **Desktop: `maxDuration` was silently ignored.** The field was accepted by `RecordingConfig` and documented as cross-platform, but nothing on desktop ever read it — recordings never auto-stopped regardless of the value. A recording now spawns a watcher that stops it after `maxDuration` seconds, matching the existing mobile behavior.
 - **Desktop: `stopRecording()` could permanently brick the recorder.** If finalizing the WAV file failed (e.g. disk full), the error was returned before the recorder's internal state was reset to idle — every subsequent `startRecording()` call would then fail with "Already recording" for the rest of the process's lifetime. State is now reset regardless of whether finalizing succeeds.
 - **Desktop: no protection against path traversal in `outputPath`.** A `validate_path` traversal guard existed in the codebase but was never called from the recording path. It's now applied to every user-supplied `outputPath`.

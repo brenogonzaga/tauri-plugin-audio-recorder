@@ -7,586 +7,411 @@ import WebKit
 
 class RecordingConfig: Decodable {
     let outputPath: String
-    let format: String?
     let quality: String?
     let maxDuration: Int?
     let progressInterval: Int?
 }
 
+/// All state lives on the main queue.
+///
+/// `AVAudioRecorder` delivers its delegate callbacks on the thread that started
+/// it, and Tauri dispatches commands on a GCD queue with no run loop. Hopping to
+/// the main queue gets those callbacks delivered and keeps commands, callbacks
+/// and session interruptions from racing each other.
 class AudioRecorderPlugin: Plugin, AVAudioRecorderDelegate {
-    private let lock = NSRecursiveLock()
-
     private var audioRecorder: AVAudioRecorder?
-    private var recordingStartTime: Date?
-    private var pausedDuration: TimeInterval = 0
-    private var pauseStartTime: Date?
-    private var isRecording: Bool = false
-    private var currentFilePath: String?
+    private var isPaused = false
     private var currentSampleRate: Int = 44100
     private var currentChannels: Int = 1
     private var maxDuration: TimeInterval = 0
+    private var maxDurationTimer: DispatchSourceTimer?
     private var progressTimer: DispatchSourceTimer?
-    private var wasRecordingBeforeInterruption: Bool = false
+    private var pausedByInterruption = false
 
-    /// Result of a recording that stopped on its own (`maxDuration`), kept for
-    /// the next `stopRecording()` so the file is never orphaned.
-    private var pendingResult: JSObject?
+    /// Outcome of a recording that ended on its own, still owed to the next
+    /// `stopRecording()`.
+    private var uncollected: ((Invoke) -> Void)?
 
     private static let minProgressInterval = 50
 
+    private var isRecording: Bool { audioRecorder != nil }
+
     override init() {
         super.init()
-        setupInterruptionHandling()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    // MARK: - Threading
-
-    /// Runs AVFoundation work on the main queue.
-    ///
-    /// `AVAudioRecorder` delivers its delegate callbacks — including the one
-    /// that ends a `maxDuration` recording — on the thread that started it.
-    /// Tauri dispatches commands on a GCD queue with no run loop, so anything
-    /// started there would never be called back. The main thread always has
-    /// one.
-    private func onMain(_ body: @escaping () -> Void) {
-        if Thread.isMainThread {
-            body()
-        } else {
-            DispatchQueue.main.async(execute: body)
-        }
-    }
-
-    private func withLock<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
-    // MARK: - Interruptions
-
-    private func setupInterruptionHandling() {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionInterruption),
             name: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance()
         )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleAudioRouteChange),
-            name: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance()
-        )
     }
 
-    /// Handles audio interruptions such as phone calls, Siri activation, etc.
-    @objc private func handleAudioSessionInterruption(notification: Notification) {
-        guard let userInfo = notification.userInfo,
-            let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-            let type = AVAudioSession.InterruptionType(rawValue: typeValue)
-        else {
-            return
-        }
-
-        switch type {
-        case .began:
-            withLock {
-                guard isRecording, pauseStartTime == nil else { return }
-                wasRecordingBeforeInterruption = true
-                audioRecorder?.pause()
-                pauseStartTime = Date()
-                NSLog("[AudioRecorder] Recording paused by an interruption")
-            }
-            emitStateChange()
-
-        case .ended:
-            guard let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else {
-                return
-            }
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            guard options.contains(.shouldResume) else {
-                withLock { wasRecordingBeforeInterruption = false }
-                return
-            }
-
-            var resumed = false
-            withLock {
-                guard wasRecordingBeforeInterruption, isRecording else { return }
-                do {
-                    try AVAudioSession.sharedInstance().setActive(
-                        true, options: .notifyOthersOnDeactivation)
-                    resumed = resumeLocked()
-                } catch {
-                    NSLog(
-                        "[AudioRecorder] Failed to resume after interruption: \(error.localizedDescription)"
-                    )
-                }
-                wasRecordingBeforeInterruption = false
-            }
-            if resumed {
-                emitStateChange()
-            } else {
-                emitError(
-                    ErrorCodes.captureFailed,
-                    "Recording could not resume after an interruption")
-            }
-
-        @unknown default:
-            break
-        }
-    }
-
-    /// Handles audio route changes (headphones plugged/unplugged, Bluetooth, etc.)
-    @objc private func handleAudioRouteChange(notification: Notification) {
-        guard let userInfo = notification.userInfo,
-            let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
-            let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
-        else {
-            return
-        }
-
-        if reason == .oldDeviceUnavailable {
-            NSLog("[AudioRecorder] Input device disconnected mid-recording")
-        }
+    private func onMain(_ body: @escaping () -> Void) {
+        DispatchQueue.main.async(execute: body)
     }
 
     // MARK: - Events
 
-    /// Caller must hold the lock.
-    private func statusLocked() -> JSObject {
+    private func statusObject() -> JSObject {
         let state: String
         if !isRecording {
             state = "idle"
-        } else if pauseStartTime != nil {
+        } else if isPaused {
             state = "paused"
         } else {
             state = "recording"
         }
-
         return [
             "state": state,
-            "durationMs": isRecording ? elapsedMsLocked() : 0,
-            "outputPath": currentFilePath ?? NSNull(),
+            "durationMs": elapsedMs(),
+            "outputPath": audioRecorder?.url.path ?? NSNull(),
         ]
     }
 
     private func emitStateChange() {
-        let status = withLock { statusLocked() }
-        trigger("stateChange", data: status)
+        trigger("stateChange", data: statusObject())
     }
 
-    private func emitError(_ code: String, _ message: String) {
-        NSLog("[AudioRecorder] \(code): \(message)")
-        trigger("error", data: ["code": code, "message": message] as JSObject)
+    /// `currentTime` already leaves out the time spent paused.
+    private func elapsedMs() -> Int {
+        Int(((audioRecorder?.currentTime ?? 0) * 1000).rounded())
     }
 
-    /// Caller must hold the lock.
-    private func elapsedMsLocked() -> Int {
-        guard let startedAt = recordingStartTime else { return 0 }
-        return RecordingClock.elapsedMs(
-            startedAt: startedAt,
-            now: Date(),
-            pausedTotal: pausedDuration,
-            pausedAt: pauseStartTime
-        )
-    }
-
-    // MARK: - startRecording
+    // MARK: - Start
 
     @objc public func startRecording(_ invoke: Invoke) throws {
         let config = try invoke.parseArgs(RecordingConfig.self)
 
-        if withLock({ isRecording }) {
+        // Prompts if the user was never asked, and answers right away if not.
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            self?.onMain {
+                guard granted else {
+                    invoke.reject(
+                        "Microphone permission denied. Please enable it in Settings.",
+                        code: ErrorCodes.permissionDenied)
+                    return
+                }
+                self?.start(config, invoke)
+            }
+        }
+    }
+
+    private func start(_ config: RecordingConfig, _ invoke: Invoke) {
+        guard !isRecording else {
             invoke.reject("Already recording", code: ErrorCodes.alreadyRecording)
             return
         }
 
-        let permission = AVAudioSession.sharedInstance().recordPermission
-        switch permission {
-        case .granted:
-            startRecordingWithConfig(config, invoke: invoke)
+        let sampleRate = AudioQualityPreset.sampleRate(config.quality)
+        let channels = AudioQualityPreset.channels(config.quality)
 
-        case .denied:
-            invoke.reject(
-                "Microphone permission denied. Please enable it in Settings.",
-                code: ErrorCodes.permissionDenied)
+        do {
+            let fileUrl = try outputUrl(for: config.outputPath)
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(
+                .playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true)
 
-        case .undetermined:
-            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-                guard let self = self else { return }
-                if granted {
-                    self.startRecordingWithConfig(config, invoke: invoke)
-                } else {
-                    invoke.reject(
-                        "Microphone permission not granted", code: ErrorCodes.permissionDenied)
-                }
-            }
-
-        @unknown default:
-            invoke.reject("Unknown microphone permission status", code: ErrorCodes.permissionDenied)
-        }
-    }
-
-    private func startRecordingWithConfig(_ config: RecordingConfig, invoke: Invoke) {
-        onMain { [weak self] in
-            guard let self = self else { return }
-
-            let sampleRate = AudioQualityPreset.sampleRate(config.quality)
-            let channels = AudioQualityPreset.channels(config.quality)
-            let timestamp = Int(Date().timeIntervalSince1970 * 1000)
-            let baseName = OutputNaming.baseName(config.outputPath, timestampMs: timestamp)
-
-            // Always the caches directory: an app-supplied directory is not
-            // necessarily writable from the sandbox, and the real path is
-            // reported back in the result either way.
-            guard
-                let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
-                    .first
-            else {
-                invoke.reject(
-                    "No caches directory available", code: ErrorCodes.recordingError)
-                return
-            }
-            let fileUrl = cacheDir.appendingPathComponent("\(baseName).m4a")
-
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(
-                    .playAndRecord, mode: .default,
-                    options: [.defaultToSpeaker, .allowBluetooth])
-                try session.setActive(true, options: .notifyOthersOnDeactivation)
-
-                let settings: [String: Any] = [
+            let recorder = try AVAudioRecorder(
+                url: fileUrl,
+                settings: [
                     AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
                     AVSampleRateKey: sampleRate,
                     AVNumberOfChannelsKey: channels,
                     AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                    AVEncoderBitRateKey: 128000,
-                ]
+                    AVEncoderBitRateKey: AudioQualityPreset.bitRate(config.quality),
+                ])
+            recorder.delegate = self
+            recorder.isMeteringEnabled = true
 
-                let recorder = try AVAudioRecorder(url: fileUrl, settings: settings)
-                recorder.delegate = self
-                recorder.isMeteringEnabled = true
-
-                let limit = TimeInterval(max(0, config.maxDuration ?? 0))
-                // `record()` returns false when the session is unavailable —
-                // ignoring it used to leave the plugin "recording" nothing.
-                let started = limit > 0 ? recorder.record(forDuration: limit) : recorder.record()
-                guard started else {
-                    self.deactivateSession()
-                    invoke.reject(
-                        "Failed to start recording: the audio session is unavailable",
-                        code: ErrorCodes.recordingError)
-                    return
-                }
-
-                self.withLock {
-                    self.audioRecorder = recorder
-                    self.currentFilePath = fileUrl.path
-                    self.currentSampleRate = sampleRate
-                    self.currentChannels = channels
-                    self.maxDuration = limit
-                    self.isRecording = true
-                    self.pauseStartTime = nil
-                    self.recordingStartTime = Date()
-                    self.pausedDuration = 0
-                    self.pendingResult = nil
-                }
-
-                self.startProgressTimer(config.progressInterval ?? 0)
-                NSLog(
-                    "[AudioRecorder] Recording to \(fileUrl.path) (\(sampleRate)Hz, \(channels) ch)"
-                )
-                self.emitStateChange()
-                invoke.resolve()
-            } catch {
-                self.cleanup()
-                invoke.reject(
-                    "Failed to start recording: \(error.localizedDescription)",
-                    code: ErrorCodes.recordingError)
+            // Returns false, without throwing, when the session is unavailable.
+            guard recorder.record() else {
+                recorder.deleteRecording()
+                throw RecorderFailure("the audio session is unavailable")
             }
+
+            audioRecorder = recorder
+            currentSampleRate = sampleRate
+            currentChannels = channels
+            maxDuration = TimeInterval(config.maxDuration ?? 0)
+            uncollected = nil
+            armMaxDuration()
+            startProgressTimer(config.progressInterval ?? 0)
+
+            NSLog("[AudioRecorder] Recording to \(fileUrl.path) (\(sampleRate)Hz, \(channels) ch)")
+            emitStateChange()
+            invoke.resolve()
+        } catch {
+            cleanup()
+            invoke.reject(
+                "Failed to start recording: \(error.localizedDescription)",
+                code: ErrorCodes.recordingError)
         }
     }
 
-    // MARK: - Progress
+    /// Always the caches directory: an app-supplied directory is not
+    /// necessarily writable from the sandbox, and the real path is reported
+    /// back in the result either way.
+    private func outputUrl(for outputPath: String) throws -> URL {
+        let cacheDir = try FileManager.default.url(
+            for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let timestamp = Int(Date().timeIntervalSince1970 * 1000)
+        let baseName = OutputNaming.baseName(outputPath, timestampMs: timestamp)
+        return cacheDir.appendingPathComponent("\(baseName).m4a")
+    }
+
+    // MARK: - Timers
+
+    /// Schedules the auto-stop for whatever is left of `maxDuration`.
+    ///
+    /// Not `record(forDuration:)`: its limit counts from the start of the file,
+    /// and a pause in between makes it cut the recording short.
+    private func armMaxDuration() {
+        guard maxDuration > 0 else { return }
+        let remaining = max(0, maxDuration - (audioRecorder?.currentTime ?? 0))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + remaining)
+        timer.setEventHandler { [weak self] in self?.endOnItsOwn() }
+        timer.resume()
+        maxDurationTimer = timer
+    }
 
     private func startProgressTimer(_ requestedInterval: Int) {
         guard requestedInterval > 0 else { return }
-        let interval = max(requestedInterval, Self.minProgressInterval)
-
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
-        timer.schedule(
-            deadline: .now() + .milliseconds(interval),
-            repeating: .milliseconds(interval)
-        )
+        let interval = DispatchTimeInterval.milliseconds(
+            max(requestedInterval, Self.minProgressInterval))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in self?.emitProgress() }
-        withLock {
-            progressTimer?.cancel()
-            progressTimer = timer
-        }
         timer.resume()
+        progressTimer = timer
     }
 
     private func emitProgress() {
-        let payload: JSObject? = withLock {
-            guard isRecording, let recorder = audioRecorder else { return nil }
-            let peak: Double
-            if pauseStartTime != nil {
-                peak = 0
-            } else {
-                recorder.updateMeters()
-                peak = LevelMeter.linearPeak(decibels: recorder.peakPower(forChannel: 0))
-            }
-            return ["durationMs": elapsedMsLocked(), "peak": peak]
+        guard let recorder = audioRecorder else { return }
+        var peak = 0.0
+        if !isPaused {
+            recorder.updateMeters()
+            peak = LevelMeter.linearPeak(decibels: recorder.peakPower(forChannel: 0))
         }
-        guard let payload = payload else { return }
-        trigger("progress", data: payload)
+        trigger("progress", data: ["durationMs": elapsedMs(), "peak": peak])
     }
 
-    // MARK: - stopRecording
+    // MARK: - Stop
 
     @objc public func stopRecording(_ invoke: Invoke) throws {
-        onMain { [weak self] in
-            guard let self = self else { return }
-
-            let pending: JSObject? = self.withLock {
-                guard !self.isRecording else { return nil }
-                let result = self.pendingResult
-                self.pendingResult = nil
-                return result
-            }
-
-            if let pending = pending {
-                // A `maxDuration` limit ended this recording already; its
-                // result is still owed to the caller.
-                invoke.resolve(pending.mapValues { $0 as Any? })
+        onMain { [self] in
+            guard isRecording else {
+                if let settle = uncollected {
+                    uncollected = nil
+                    settle(invoke)
+                } else {
+                    invoke.reject("Not recording", code: ErrorCodes.notRecording)
+                }
                 return
             }
 
-            guard self.withLock({ self.isRecording }) else {
-                invoke.reject("Not recording", code: ErrorCodes.notRecording)
-                return
-            }
-
-            self.audioRecorder?.stop()
-            guard let result = self.finalize() else {
-                invoke.reject("Failed to stop recording", code: ErrorCodes.captureFailed)
-                return
-            }
-
-            self.trigger("finished", data: result)
-            self.emitStateChange()
+            let result = finishFile()
+            trigger("finished", data: result)
             invoke.resolve(result.mapValues { $0 as Any? })
         }
     }
 
-    /// Collects the result of a stopped recording and resets state.
-    /// Returns nil when there was nothing to finalize.
-    private func finalize() -> JSObject? {
-        let result: JSObject? = withLock {
-            guard isRecording, let filePath = currentFilePath else { return nil }
-
-            let durationMs = elapsedMsLocked()
-            let attributes = try? FileManager.default.attributesOfItem(atPath: filePath)
-            let fileSize = (attributes?[.size] as? Int) ?? 0
-            if fileSize == 0 {
-                NSLog("[AudioRecorder] Recording file is empty: \(filePath)")
-            }
-
-            let result: JSObject = [
-                "filePath": filePath,
-                "durationMs": durationMs,
-                "fileSize": fileSize,
-                "sampleRate": currentSampleRate,
-                "channels": currentChannels,
-            ]
-            NSLog("[AudioRecorder] Stopped recording: \(filePath) (\(durationMs)ms)")
-            return result
-        }
-
+    /// Stops the recorder, returns to idle and describes the finished file.
+    private func finishFile() -> JSObject {
+        let elapsed = elapsedMs()
+        let url = audioRecorder?.url
+        audioRecorder?.stop()
         cleanup()
-        return result
+        emitStateChange()
+
+        let attributes = url.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
+        // The file is the authority: the clock also counts the moments the
+        // hardware takes to start again after a pause.
+        let durationMs = url.flatMap(Self.durationMs) ?? elapsed
+        NSLog("[AudioRecorder] Stopped recording: \(url?.path ?? "") (\(durationMs)ms)")
+        return [
+            "filePath": url?.path ?? "",
+            "durationMs": durationMs,
+            "fileSize": (attributes?[.size] as? Int) ?? 0,
+            "sampleRate": currentSampleRate,
+            "channels": currentChannels,
+        ]
     }
 
-    /// `record(forDuration:)` reached its limit, or the recorder stopped on
-    /// its own. A manual stop finalizes first, so this becomes a no-op there.
-    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        guard withLock({ isRecording }) else { return }
+    private static func durationMs(of url: URL) -> Int? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        return Int((Double(file.length) / file.fileFormat.sampleRate * 1000).rounded())
+    }
 
-        guard flag, let result = finalize() else {
-            cleanup()
-            emitStateChange()
-            emitError(ErrorCodes.captureFailed, "The recording ended before it could be written")
+    /// Ends a recording nobody called `stopRecording()` on: `maxDuration` was
+    /// reached, or capture broke down with `failure`.
+    private func endOnItsOwn(failure: String? = nil) {
+        let result = finishFile()
+        guard let failure = failure else {
+            uncollected = { $0.resolve(result.mapValues { $0 as Any? }) }
+            trigger("finished", data: result)
             return
         }
 
-        withLock { pendingResult = result }
-        trigger("finished", data: result)
-        emitStateChange()
+        let message = "Recording incomplete: \(failure)"
+        NSLog("[AudioRecorder] \(message)")
+        uncollected = { $0.reject(message, code: ErrorCodes.captureFailed) }
+        trigger("error", data: ["code": ErrorCodes.captureFailed, "message": message])
+    }
+
+    /// Also called for a manual stop, but by then the recorder has been let go.
+    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        onMain { [self] in
+            guard recorder === audioRecorder else { return }
+            endOnItsOwn(failure: flag ? nil : "the file could not be written")
+        }
     }
 
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
-        let message = error?.localizedDescription ?? "unknown encoder failure"
-        cleanup()
-        emitStateChange()
-        emitError(ErrorCodes.captureFailed, "Recording failed: \(message)")
+        onMain { [self] in
+            guard recorder === audioRecorder else { return }
+            endOnItsOwn(failure: error?.localizedDescription ?? "unknown encoder failure")
+        }
     }
 
-    // MARK: - pause / resume
+    // MARK: - Pause / resume
 
+    /// Idempotent, like the desktop implementation.
     @objc public func pauseRecording(_ invoke: Invoke) throws {
-        onMain { [weak self] in
-            guard let self = self else { return }
-
-            var outcome: String? = nil
-            self.withLock {
-                guard self.isRecording else {
-                    outcome = ErrorCodes.notRecording
-                    return
-                }
-                // Idempotent, like the desktop implementation.
-                guard self.pauseStartTime == nil else { return }
-                self.audioRecorder?.pause()
-                self.pauseStartTime = Date()
-            }
-
-            if let code = outcome {
-                invoke.reject("Not recording", code: code)
+        onMain { [self] in
+            guard isRecording else {
+                invoke.reject("Not recording", code: ErrorCodes.notRecording)
                 return
             }
-            self.emitStateChange()
+            // The user's own pause outranks the one an interruption made.
+            pausedByInterruption = false
+            pause()
             invoke.resolve()
         }
     }
 
     @objc public func resumeRecording(_ invoke: Invoke) throws {
-        onMain { [weak self] in
-            guard let self = self else { return }
-
-            var notRecording = false
-            var resumed = true
-            self.withLock {
-                guard self.isRecording else {
-                    notRecording = true
-                    return
-                }
-                guard self.pauseStartTime != nil else { return }
-                resumed = self.resumeLocked()
-            }
-
-            if notRecording {
+        onMain { [self] in
+            guard isRecording else {
                 invoke.reject("Not recording", code: ErrorCodes.notRecording)
                 return
             }
-            guard resumed else {
+            guard resume() else {
                 invoke.reject(
                     "Failed to resume: the audio session is unavailable",
                     code: ErrorCodes.recordingError)
                 return
             }
-            self.emitStateChange()
             invoke.resolve()
         }
     }
 
-    /// Resumes a paused recording. Caller must hold the lock.
-    ///
-    /// Re-arms the remaining `maxDuration`: a plain `record()` would drop the
-    /// limit set when the recording started.
-    private func resumeLocked() -> Bool {
-        guard let recorder = audioRecorder, let pausedAt = pauseStartTime else { return true }
+    private func pause() {
+        guard !isPaused else { return }
+        audioRecorder?.pause()
+        isPaused = true
+        maxDurationTimer?.cancel()
+        emitStateChange()
+    }
 
-        let started: Bool
-        if maxDuration > 0 {
-            let alreadyRecorded = TimeInterval(elapsedMsLocked()) / 1000
-            let remaining = max(0.1, maxDuration - alreadyRecorded)
-            started = recorder.record(forDuration: remaining)
-        } else {
-            started = recorder.record()
-        }
+    private func resume() -> Bool {
+        guard let recorder = audioRecorder, isPaused else { return true }
 
-        guard started else { return false }
-        pausedDuration += Date().timeIntervalSince(pausedAt)
-        pauseStartTime = nil
+        // An interruption leaves the session inactive.
+        try? AVAudioSession.sharedInstance().setActive(true)
+        guard recorder.record() else { return false }
+        isPaused = false
+        pausedByInterruption = false
+        armMaxDuration()
+        emitStateChange()
         return true
     }
 
-    // MARK: - status / devices / permissions
+    /// Phone calls, Siri, alarms: pauses the recording, and resumes it once
+    /// the system says that is appropriate.
+    @objc private func handleAudioSessionInterruption(notification: Notification) {
+        guard let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: typeValue)
+        else { return }
+        let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+        let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue ?? 0)
+
+        onMain { [self] in
+            guard isRecording else { return }
+            if type == .began, !isPaused {
+                pausedByInterruption = true
+                pause()
+            } else if type == .ended, pausedByInterruption, options.contains(.shouldResume),
+                !resume()
+            {
+                // Still paused, so the app can retry with `resumeRecording()`.
+                trigger(
+                    "error",
+                    data: [
+                        "code": ErrorCodes.recordingError,
+                        "message": "Recording could not resume after an interruption",
+                    ])
+            }
+        }
+    }
+
+    // MARK: - Status / devices / permission
 
     @objc public func getStatus(_ invoke: Invoke) throws {
-        let status = withLock { statusLocked() }
-        invoke.resolve(status.mapValues { $0 as Any? })
+        onMain { [self] in
+            invoke.resolve(statusObject().mapValues { $0 as Any? })
+        }
     }
 
     @objc public func getDevices(_ invoke: Invoke) throws {
         let session = AVAudioSession.sharedInstance()
-        let activeUid = session.currentRoute.inputs.first?.uid
-        var devices: [JSValue] = []
+        let active = session.currentRoute.inputs.first
+        // Every microphone the session could switch to, not just the routed one.
+        let inputs = session.availableInputs ?? active.map { [$0] } ?? []
 
-        // `availableInputs` is the real list — every microphone the session
-        // could switch to, not just the one currently routed.
-        for input in session.availableInputs ?? [] {
-            devices.append([
+        var devices: [JSObject] = inputs.map { input in
+            [
                 "id": input.uid,
                 "name": input.portName,
-                "isDefault": input.uid == activeUid,
-            ] as JSObject)
+                "isDefault": input.uid == (active ?? inputs.first)?.uid,
+            ]
         }
-
         if devices.isEmpty {
-            if let current = session.currentRoute.inputs.first {
-                devices.append([
-                    "id": current.uid,
-                    "name": current.portName,
-                    "isDefault": true,
-                ] as JSObject)
-            } else {
-                devices.append([
-                    "id": "default",
-                    "name": "Default Microphone",
-                    "isDefault": true,
-                ] as JSObject)
-            }
+            devices = [["id": "default", "name": "Default Microphone", "isDefault": true]]
         }
-
         invoke.resolve(["devices": devices])
     }
 
     @objc public func checkPermission(_ invoke: Invoke) throws {
-        let permission = AVAudioSession.sharedInstance().recordPermission
-        invoke.resolve([
-            "granted": permission == .granted,
-            // iOS never lets you re-prompt after an explicit denial (no rationale API
-            // like Android's), so "can request" is simply "not permanently denied".
-            "canRequest": permission != .denied,
-        ])
+        resolvePermission(invoke)
     }
 
     @objc public func requestPermission(_ invoke: Invoke) throws {
-        let session = AVAudioSession.sharedInstance()
-
-        if session.recordPermission == .granted {
-            invoke.resolve(["granted": true, "canRequest": false])
-            return
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] _ in
+            self?.onMain { self?.resolvePermission(invoke) }
         }
+    }
 
-        session.requestRecordPermission { granted in
-            // Apple doesn't guarantee this completion runs on the main thread,
-            // and invoke.resolve() touches the WKWebView, so hop back.
-            DispatchQueue.main.async {
-                invoke.resolve(["granted": granted, "canRequest": granted])
-            }
-        }
+    private func resolvePermission(_ invoke: Invoke) {
+        let permission = AVAudioSession.sharedInstance().recordPermission
+        invoke.resolve([
+            "granted": permission == .granted,
+            // iOS shows its prompt only once.
+            "canRequest": permission == .undetermined,
+        ])
     }
 
     // MARK: - Teardown
 
-    private func deactivateSession() {
+    private func cleanup() {
+        maxDurationTimer?.cancel()
+        maxDurationTimer = nil
+        progressTimer?.cancel()
+        progressTimer = nil
+        audioRecorder = nil
+        isPaused = false
+        pausedByInterruption = false
         do {
             try AVAudioSession.sharedInstance().setActive(
                 false, options: .notifyOthersOnDeactivation)
@@ -595,25 +420,14 @@ class AudioRecorderPlugin: Plugin, AVAudioRecorderDelegate {
                 "[AudioRecorder] Failed to deactivate audio session: \(error.localizedDescription)")
         }
     }
+}
 
-    private func cleanup() {
-        withLock {
-            progressTimer?.cancel()
-            progressTimer = nil
-            audioRecorder = nil
-            isRecording = false
-            currentFilePath = nil
-            recordingStartTime = nil
-            pausedDuration = 0
-            pauseStartTime = nil
-            maxDuration = 0
-            wasRecordingBeforeInterruption = false
-        }
-        deactivateSession()
-    }
+private struct RecorderFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
 }
 
 @_cdecl("init_plugin_audio_recorder")
-func initPlugin() -> Plugin {
+public func initPlugin() -> Plugin {
     return AudioRecorderPlugin()
 }

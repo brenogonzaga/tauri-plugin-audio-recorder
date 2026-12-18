@@ -31,6 +31,13 @@ class AudioQualityPresetTest {
         assertEquals(48000, AudioQualityPreset.sampleRate("HIGH"))
         assertEquals(2, AudioQualityPreset.channels("High"))
     }
+
+    @Test
+    fun bit_rate_fits_the_sample_rate() {
+        assertEquals(32_000, AudioQualityPreset.bitRate("low"))
+        assertEquals(128_000, AudioQualityPreset.bitRate("medium"))
+        assertEquals(128_000, AudioQualityPreset.bitRate("high"))
+    }
 }
 
 class OutputNamingTest {

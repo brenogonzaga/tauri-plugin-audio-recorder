@@ -2,17 +2,12 @@ package com.audio_recorder
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
-import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
-import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
+import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -31,7 +26,6 @@ import java.util.concurrent.TimeUnit
 @InvokeArg
 class RecordingConfigArgs {
     var outputPath: String = ""
-    var format: String = "wav"
     var quality: String = "medium"
     var maxDuration: Int = 0
     var progressInterval: Int = 0
@@ -54,6 +48,7 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
     private val worker = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "audio-recorder").apply { isDaemon = true }
     }
+    private val audioFocus = AudioFocusController(activity)
 
     private var mediaRecorder: MediaRecorder? = null
     private var currentFilePath: String? = null
@@ -63,76 +58,19 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
     private var isRecording: Boolean = false
     private var currentSampleRate: Int = 44100
     private var currentChannels: Int = 1
+    private var maxDurationMs: Long = 0
     private var maxDurationTask: ScheduledFuture<*>? = null
     private var progressTask: ScheduledFuture<*>? = null
 
     /**
-     * Result of a recording that stopped on its own (`maxDuration`), kept for
-     * the next `stopRecording()` so the file is never orphaned.
+     * Outcome of a recording that ended on its own, still owed to the next
+     * `stopRecording()`.
      */
-    private var pendingResult: JSObject? = null
-
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus: Boolean = false
+    private var uncollected: ((Invoke) -> Unit)? = null
 
     companion object {
         private const val TAG = "AudioRecorderPlugin"
         private const val MIN_PROGRESS_INTERVAL_MS = 50L
-        private const val AAC_BITRATE = 128000
-    }
-
-    init {
-        audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    }
-
-    // ---------------------------------------------------------------- audio focus
-
-    private fun requestAudioFocus(): Boolean {
-        if (hasAudioFocus) return true
-
-        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val focusRequest =
-                AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setOnAudioFocusChangeListener { focusChange ->
-                        Log.d(TAG, "Audio focus changed: $focusChange")
-                    }
-                    .build()
-            audioFocusRequest = focusRequest
-            audioManager?.requestAudioFocus(focusRequest)
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager?.requestAudioFocus(
-                null,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
-            )
-        }
-
-        hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (!hasAudioFocus) {
-            Log.w(TAG, "Could not obtain audio focus for recording")
-        }
-        return hasAudioFocus
-    }
-
-    private fun releaseAudioFocus() {
-        if (!hasAudioFocus) return
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager?.abandonAudioFocus(null)
-        }
-        hasAudioFocus = false
-        audioFocusRequest = null
     }
 
     // ---------------------------------------------------------------- events
@@ -152,16 +90,9 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun emitStateChange() = trigger("stateChange", statusObject())
 
-    private fun emitError(code: String, message: String) {
-        trigger("error", JSObject().apply {
-            put("code", code)
-            put("message", message)
-        })
-    }
-
     private fun elapsedMs(): Long = RecordingClock.elapsedMs(
         startedAt = recordingStartTime,
-        now = System.currentTimeMillis(),
+        now = SystemClock.elapsedRealtime(),
         pausedTotal = pausedDuration,
         pausedAt = pauseStartTime
     )
@@ -181,12 +112,11 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
     fun startRecording(invoke: Invoke) {
         val config = invoke.parseArgs(RecordingConfigArgs::class.java)
         onWorker(invoke) {
-            val granted = ContextCompat.checkSelfPermission(
-                activity,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-
-            if (!granted) {
+            if (isRecording) {
+                invoke.reject("Already recording", ErrorCodes.ALREADY_RECORDING)
+                return@onWorker
+            }
+            if (!isMicrophoneGranted()) {
                 // Deliberately does not prompt: the dialog belongs to a user
                 // action, and a prompt raised here would resolve long after
                 // this call already failed.
@@ -197,17 +127,13 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
                 return@onWorker
             }
 
-            if (isRecording) {
-                invoke.reject("Already recording", ErrorCodes.ALREADY_RECORDING)
-                return@onWorker
-            }
-
             try {
                 startInternal(config)
                 emitStateChange()
                 invoke.resolve()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start recording: ${e.message}", e)
+                currentFilePath?.let { File(it).delete() }
                 cleanup()
                 invoke.reject(
                     "Failed to start recording: ${e.message}",
@@ -229,7 +155,7 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         val filePath = File(activity.cacheDir, "$baseName.m4a").absolutePath
         currentFilePath = filePath
 
-        requestAudioFocus()
+        audioFocus.acquire()
 
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(activity)
@@ -243,31 +169,32 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
         recorder.setAudioSamplingRate(currentSampleRate)
-        recorder.setAudioEncodingBitRate(AAC_BITRATE)
+        recorder.setAudioEncodingBitRate(AudioQualityPreset.bitRate(config.quality))
         recorder.setAudioChannels(currentChannels)
         recorder.setOutputFile(filePath)
+        // Delivered on the main thread; the state it touches belongs to the worker.
+        recorder.setOnErrorListener { source, what, extra ->
+            runCatching {
+                worker.execute {
+                    if (source === mediaRecorder) {
+                        endOnItsOwn("the system recorder failed ($what, $extra)")
+                    }
+                }
+            }
+        }
         recorder.prepare()
         recorder.start()
 
         isRecording = true
         pauseStartTime = null
-        recordingStartTime = System.currentTimeMillis()
+        recordingStartTime = SystemClock.elapsedRealtime()
         pausedDuration = 0
-        pendingResult = null
+        maxDurationMs = config.maxDuration * 1000L
+        uncollected = null
 
-        Log.i(
-            TAG,
-            "Recording to $filePath (${currentSampleRate}Hz, $currentChannels ch)"
-        )
+        Log.i(TAG, "Recording to $filePath (${currentSampleRate}Hz, $currentChannels ch)")
 
-        if (config.maxDuration > 0) {
-            maxDurationTask = worker.schedule(
-                { autoStop() },
-                config.maxDuration.toLong(),
-                TimeUnit.SECONDS
-            )
-        }
-
+        armMaxDuration()
         if (config.progressInterval > 0) {
             val interval = config.progressInterval.toLong().coerceAtLeast(MIN_PROGRESS_INTERVAL_MS)
             progressTask = worker.scheduleWithFixedDelay(
@@ -279,16 +206,19 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Schedules the auto-stop for whatever is left of `maxDuration`. */
+    private fun armMaxDuration() {
+        if (maxDurationMs <= 0) return
+        val remaining = (maxDurationMs - elapsedMs()).coerceAtLeast(0)
+        maxDurationTask = worker.schedule({ endOnItsOwn() }, remaining, TimeUnit.MILLISECONDS)
+    }
+
     private fun emitProgress() {
         if (!isRecording) return
         val amplitude = if (pauseStartTime != null) {
             0
         } else {
-            try {
-                mediaRecorder?.maxAmplitude ?: 0
-            } catch (e: IllegalStateException) {
-                0
-            }
+            runCatching { mediaRecorder?.maxAmplitude }.getOrNull() ?: 0
         }
         trigger("progress", JSObject().apply {
             put("durationMs", elapsedMs())
@@ -296,32 +226,41 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         })
     }
 
-    /** Runs on the worker thread, so it can never overlap a manual stop. */
-    private fun autoStop() {
+    /**
+     * Ends a recording nobody called `stopRecording()` on: `maxDuration` was
+     * reached, or capture broke down with [failure]. Runs on the worker
+     * thread, so it can never overlap a manual stop.
+     */
+    private fun endOnItsOwn(failure: String? = null) {
         if (!isRecording) return
-        try {
-            val result = stopInternal()
-            if (result != null) {
-                pendingResult = result
-                trigger("finished", result)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Auto-stop failed: ${e.message}", e)
-            emitError(ErrorCodes.CAPTURE_FAILED, "Auto-stop failed: ${e.message}")
-        }
+
+        val outcome = runCatching { stopInternal() }
         emitStateChange()
+
+        val reason = failure ?: outcome.exceptionOrNull()?.let { it.message ?: it.toString() }
+        if (reason == null) {
+            val result = outcome.getOrThrow()
+            uncollected = { it.resolve(result) }
+            trigger("finished", result)
+        } else {
+            val message = "Recording incomplete: $reason"
+            Log.e(TAG, message)
+            uncollected = { it.reject(message, ErrorCodes.CAPTURE_FAILED) }
+            trigger("error", JSObject().apply {
+                put("code", ErrorCodes.CAPTURE_FAILED)
+                put("message", message)
+            })
+        }
     }
 
     @Command
     fun stopRecording(invoke: Invoke) {
         onWorker(invoke) {
             if (!isRecording) {
-                // A `maxDuration` limit may have ended the recording already;
-                // its result is still owed to the caller.
-                val pending = pendingResult
-                if (pending != null) {
-                    pendingResult = null
-                    invoke.resolve(pending)
+                val settle = uncollected
+                uncollected = null
+                if (settle != null) {
+                    settle(invoke)
                 } else {
                     invoke.reject("Not recording", ErrorCodes.NOT_RECORDING)
                 }
@@ -331,15 +270,10 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 val result = stopInternal()
                 emitStateChange()
-                if (result != null) {
-                    trigger("finished", result)
-                    invoke.resolve(result)
-                } else {
-                    invoke.reject("Failed to stop recording", ErrorCodes.CAPTURE_FAILED)
-                }
+                trigger("finished", result)
+                invoke.resolve(result)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to stop recording: ${e.message}", e)
-                cleanup()
                 emitStateChange()
                 invoke.reject(
                     "Failed to stop recording: ${e.message}",
@@ -350,102 +284,89 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private fun stopInternal(): JSObject? {
-        cancelTimers()
-        releaseAudioFocus()
-
-        val filePath = currentFilePath ?: return null
-        val durationMs = elapsedMs()
-
+    /** Finalizes the file and returns to idle, whether or not that succeeds. */
+    private fun stopInternal(): JSObject {
+        val filePath = checkNotNull(currentFilePath) { "no output file" }
+        val elapsed = elapsedMs()
         try {
-            mediaRecorder?.apply {
-                stop()
-                release()
-            }
+            // Throws when nothing was captured yet, leaving an unusable file.
+            mediaRecorder?.stop()
+        } catch (e: RuntimeException) {
+            File(filePath).delete()
+            throw IllegalStateException("no audio was captured", e)
         } finally {
-            mediaRecorder = null
+            cleanup()
         }
 
-        val file = File(filePath)
-        val fileSize = if (file.exists()) file.length() else 0L
-        if (fileSize == 0L) {
-            Log.w(TAG, "Recording file is empty: $filePath")
-        }
-
-        val result = JSObject().apply {
+        // The file is the authority: the clock also counts the moments the
+        // hardware takes to start, and to start again after a pause.
+        val durationMs = fileDurationMs(filePath) ?: elapsed
+        val fileSize = File(filePath).length()
+        Log.i(TAG, "Stopped recording: $filePath (${durationMs}ms, $fileSize bytes)")
+        return JSObject().apply {
             put("filePath", filePath)
             put("durationMs", durationMs)
             put("fileSize", fileSize)
             put("sampleRate", currentSampleRate)
             put("channels", currentChannels)
         }
-
-        Log.i(TAG, "Stopped recording: $filePath (${durationMs}ms, $fileSize bytes)")
-        cleanup()
-        return result
     }
 
-    @Command
-    fun pauseRecording(invoke: Invoke) {
-        onWorker(invoke) {
-            if (!isRecording) {
-                invoke.reject("Not recording", ErrorCodes.NOT_RECORDING)
-                return@onWorker
-            }
-            if (pauseStartTime != null) {
-                // Idempotent, like the desktop implementation.
-                invoke.resolve()
-                return@onWorker
-            }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-                invoke.reject(
-                    "Pause requires Android 7.0 (API 24) or newer",
-                    ErrorCodes.NOT_SUPPORTED
-                )
-                return@onWorker
-            }
-
-            try {
-                mediaRecorder?.pause()
-                pauseStartTime = System.currentTimeMillis()
-                emitStateChange()
-                invoke.resolve()
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to pause: ${e.message}", e)
-                invoke.reject("Failed to pause: ${e.message}", ErrorCodes.RECORDING_ERROR, e)
-            }
+    private fun fileDurationMs(path: String): Long? = runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong()
+        } finally {
+            retriever.release()
         }
-    }
+    }.getOrNull()
 
     @Command
-    fun resumeRecording(invoke: Invoke) {
+    fun pauseRecording(invoke: Invoke) = setPaused(invoke, true)
+
+    @Command
+    fun resumeRecording(invoke: Invoke) = setPaused(invoke, false)
+
+    /** Idempotent, like the desktop implementation. */
+    private fun setPaused(invoke: Invoke, paused: Boolean) {
         onWorker(invoke) {
-            if (!isRecording) {
+            val recorder = mediaRecorder
+            if (!isRecording || recorder == null) {
                 invoke.reject("Not recording", ErrorCodes.NOT_RECORDING)
                 return@onWorker
             }
             val pausedAt = pauseStartTime
-            if (pausedAt == null) {
+            if (paused == (pausedAt != null)) {
                 invoke.resolve()
                 return@onWorker
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
                 invoke.reject(
-                    "Resume requires Android 7.0 (API 24) or newer",
+                    "Pause and resume require Android 7.0 (API 24) or newer",
                     ErrorCodes.NOT_SUPPORTED
                 )
                 return@onWorker
             }
 
             try {
-                mediaRecorder?.resume()
-                pausedDuration += System.currentTimeMillis() - pausedAt
-                pauseStartTime = null
+                val now = SystemClock.elapsedRealtime()
+                if (pausedAt == null) {
+                    recorder.pause()
+                    pauseStartTime = now
+                    maxDurationTask?.cancel(false)
+                } else {
+                    recorder.resume()
+                    pausedDuration += now - pausedAt
+                    pauseStartTime = null
+                    armMaxDuration()
+                }
                 emitStateChange()
                 invoke.resolve()
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to resume: ${e.message}", e)
-                invoke.reject("Failed to resume: ${e.message}", ErrorCodes.RECORDING_ERROR, e)
+            } catch (e: IllegalStateException) {
+                val action = if (paused) "pause" else "resume"
+                Log.e(TAG, "Failed to $action: ${e.message}", e)
+                invoke.reject("Failed to $action: ${e.message}", ErrorCodes.RECORDING_ERROR, e)
             }
         }
     }
@@ -458,127 +379,68 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun getDevices(invoke: Invoke) {
         onWorker(invoke) {
-            val devicesArray = JSArray()
-            val manager = audioManager
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && manager != null) {
-                for (device in manager.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-                    devicesArray.put(JSObject().apply {
-                        put("id", device.id.toString())
-                        put("name", inputName(device))
-                        put("isDefault", device.type == AudioDeviceInfo.TYPE_BUILTIN_MIC)
-                    })
-                }
-            }
-
-            if (devicesArray.length() == 0) {
-                devicesArray.put(JSObject().apply {
-                    put("id", "default")
-                    put("name", "Default Microphone")
-                    put("isDefault", true)
+            val devices = JSArray()
+            for (input in AudioInputs.list(activity)) {
+                devices.put(JSObject().apply {
+                    put("id", input.id)
+                    put("name", input.name)
+                    put("isDefault", input.isDefault)
                 })
             }
-
-            invoke.resolve(JSObject().apply { put("devices", devicesArray) })
+            invoke.resolve(JSObject().apply { put("devices", devices) })
         }
     }
 
-    private fun inputName(device: AudioDeviceInfo): String {
-        val product = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            device.productName?.toString()?.trim().orEmpty()
-        } else {
-            ""
-        }
-        val kind = when (device.type) {
-            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Built-in microphone"
-            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth headset"
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB microphone"
-            else -> "Microphone"
-        }
-        return if (product.isEmpty() || product == kind) kind else "$kind ($product)"
-    }
+    // ---------------------------------------------------------------- permission
+
+    private fun isMicrophoneGranted() =
+        getPermissionState("microphone") == PermissionState.GRANTED
 
     @Command
     fun checkPermission(invoke: Invoke) {
-        invoke.resolve(permissionStatus())
+        val state = getPermissionState("microphone")
+        invoke.resolve(JSObject().apply {
+            put("granted", state == PermissionState.GRANTED)
+            // Tauri remembers a permanent refusal, which Android itself cannot
+            // tell apart from a prompt that was never shown.
+            put(
+                "canRequest",
+                state == PermissionState.PROMPT || state == PermissionState.PROMPT_WITH_RATIONALE
+            )
+        })
     }
 
     @Command
     fun requestPermission(invoke: Invoke) {
-        val granted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (granted) {
-            invoke.resolve(permissionStatus())
-            return
+        if (isMicrophoneGranted()) {
+            checkPermission(invoke)
+        } else {
+            requestPermissionForAlias("microphone", invoke, "permissionCallback")
         }
-
-        requestPermissionForAlias("microphone", invoke, "permissionCallback")
     }
 
     @PermissionCallback
-    fun permissionCallback(invoke: Invoke) {
-        invoke.resolve(permissionStatus())
-    }
-
-    private fun permissionStatus(): JSObject {
-        val granted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-
-        // shouldShowRequestPermissionRationale() is true only once the user has already
-        // denied once but not permanently ("don't ask again" / 2nd+ denial on newer
-        // Android). It's false both before the very first request and after a
-        // permanent denial — Android has no API to tell those two apart — so treat
-        // "granted, or Android says a rationale makes sense" as requestable.
-        val canRequest = granted || ActivityCompat.shouldShowRequestPermissionRationale(
-            activity,
-            Manifest.permission.RECORD_AUDIO
-        )
-
-        return JSObject().apply {
-            put("granted", granted)
-            put("canRequest", canRequest)
-        }
-    }
+    fun permissionCallback(invoke: Invoke) = checkPermission(invoke)
 
     // ---------------------------------------------------------------- teardown
 
-    private fun cancelTimers() {
+    private fun cleanup() {
         maxDurationTask?.cancel(false)
         maxDurationTask = null
         progressTask?.cancel(false)
         progressTask = null
-    }
-
-    private fun cleanup() {
-        cancelTimers()
-        releaseAudioFocus()
+        audioFocus.release()
         isRecording = false
         pauseStartTime = null
         currentFilePath = null
-        recordingStartTime = 0
-        pausedDuration = 0
-        try {
-            mediaRecorder?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing MediaRecorder during cleanup: ${e.message}")
-        }
+        mediaRecorder?.release()
         mediaRecorder = null
     }
 
     override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
-        cancelTimers()
-        try {
-            mediaRecorder?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing MediaRecorder on destroy: ${e.message}")
-        }
-        mediaRecorder = null
-        worker.shutdownNow()
+        // Finalizes a recording in progress; without `stop()` an MPEG-4 file
+        // never gets its index and cannot be played.
+        worker.execute { if (isRecording) runCatching { stopInternal() } }
+        worker.shutdown()
     }
 }

@@ -9,8 +9,15 @@ export type AudioQuality = "low" | "medium" | "high";
 export interface RecordingConfig {
   outputPath: string;
   format?: AudioFormat;
+  /**
+   * Preset to aim for. Desktop records at the closest rate and channel count
+   * the device offers; {@link RecordingResult} reports what was used.
+   */
   quality?: AudioQuality;
-  /** Maximum recording duration in seconds. 0 means no limit. */
+  /**
+   * Seconds of audio after which the recording stops itself. `0` means no
+   * limit. Time spent paused does not count.
+   */
   maxDuration?: number;
   /**
    * Input device to record from, identified by the `id` returned from
@@ -77,6 +84,7 @@ export type AudioRecorderErrorCode =
   | "INVALID_CHANNEL"
   | "UNSUPPORTED_FORMAT"
   | "INVALID_PATH"
+  | "NOT_SUPPORTED"
   | "PLUGIN_ERROR";
 
 export interface AudioRecorderError {
@@ -113,7 +121,11 @@ export function isAudioRecorderError(
 export interface PermissionResponse {
   /** Whether the permission is currently granted */
   granted: boolean;
-  /** Whether the permission can be requested (not permanently denied) */
+  /**
+   * Whether {@link requestPermission} can still show the system prompt.
+   * `false` once granted, and once the user has refused for good — send them
+   * to the system settings then.
+   */
   canRequest: boolean;
 }
 
@@ -246,10 +258,6 @@ export async function onError(
  * Mobile delivers plugin events through a channel (`addPluginListener`);
  * desktop emits them as app-level events. Subscribing to both keeps a
  * single call site working on every platform.
- *
- * Only one of the two exists per platform — `register_listener` is an
- * Android/iOS command, so on desktop that subscription is expected to fail
- * and must not take the whole call down with it.
  */
 async function listenOnBoth<T>(
   event: string,
@@ -259,15 +267,12 @@ async function listenOnBoth<T>(
     "audio-recorder",
     event,
     handler,
-  ).catch(() => null);
-  const unlisten = await listen<T>(
-    `plugin:audio-recorder:${event}`,
-    (received) => {
-      handler(received.payload);
-    },
+  );
+  const unlisten = await listen<T>(`plugin:audio-recorder:${event}`, (received) =>
+    handler(received.payload),
   );
   return () => {
     unlisten();
-    void pluginListener?.unregister();
+    void pluginListener.unregister();
   };
 }

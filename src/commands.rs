@@ -81,3 +81,19 @@ pub(crate) async fn check_permission<R: Runtime>(app: AppHandle<R>) -> Result<Pe
 pub(crate) async fn request_permission<R: Runtime>(app: AppHandle<R>) -> Result<PermissionStatus> {
     blocking(app, |recorder| recorder.request_permission()).await
 }
+
+/// `addPluginListener()` calls this on every platform. Desktop has nothing to
+/// register, since it emits app-level events; mobile must not handle it here,
+/// so that Tauri forwards it to the native plugin.
+#[cfg(desktop)]
+#[command]
+pub(crate) async fn register_listener() -> Result<()> {
+    Ok(())
+}
+
+/// Counterpart to [`register_listener`].
+#[cfg(desktop)]
+#[command]
+pub(crate) async fn remove_listener() -> Result<()> {
+    Ok(())
+}

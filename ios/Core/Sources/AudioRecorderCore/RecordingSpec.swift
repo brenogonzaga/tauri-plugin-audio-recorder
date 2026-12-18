@@ -1,6 +1,6 @@
 import Foundation
 
-/// Sample rate and channel count behind each documented quality preset.
+/// Encoder settings behind each documented quality preset.
 public enum AudioQualityPreset {
     public static func sampleRate(_ quality: String?) -> Int {
         switch quality?.lowercased() {
@@ -12,6 +12,12 @@ public enum AudioQualityPreset {
 
     public static func channels(_ quality: String?) -> Int {
         quality?.lowercased() == "high" ? 2 : 1
+    }
+
+    /// The AAC encoder refuses to start when the bit rate does not fit the
+    /// sample rate: 16 kHz mono tops out at 48 kbps.
+    public static func bitRate(_ quality: String?) -> Int {
+        quality?.lowercased() == "low" ? 32_000 : 128_000
     }
 }
 
@@ -37,36 +43,6 @@ public enum OutputNaming {
 
         let withoutExtension = (lastSegment as NSString).deletingPathExtension
         return withoutExtension.isEmpty ? lastSegment : withoutExtension
-    }
-}
-
-/// Elapsed audio time, which excludes however long the recording was paused.
-public enum RecordingClock {
-    /// - Parameters:
-    ///   - startedAt: when `record()` was called
-    ///   - now: the current time, or the moment recording stopped
-    ///   - pausedTotal: time already accumulated across completed pauses
-    ///   - pausedAt: when the current pause started, or nil while running
-    public static func elapsed(
-        startedAt: Date,
-        now: Date,
-        pausedTotal: TimeInterval,
-        pausedAt: Date?
-    ) -> TimeInterval {
-        let end = pausedAt ?? now
-        return max(0, end.timeIntervalSince(startedAt) - pausedTotal)
-    }
-
-    public static func elapsedMs(
-        startedAt: Date,
-        now: Date,
-        pausedTotal: TimeInterval,
-        pausedAt: Date?
-    ) -> Int {
-        Int(
-            (elapsed(startedAt: startedAt, now: now, pausedTotal: pausedTotal, pausedAt: pausedAt)
-                * 1000).rounded()
-        )
     }
 }
 

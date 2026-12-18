@@ -49,6 +49,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::get_channels,
             commands::check_permission,
             commands::request_permission,
+            #[cfg(desktop)]
+            commands::register_listener,
+            #[cfg(desktop)]
+            commands::remove_listener,
         ])
         .setup(|app, api| {
             #[cfg(mobile)]

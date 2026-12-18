@@ -1,6 +1,6 @@
 package com.audio_recorder
 
-/** Sample rate and channel count behind each documented quality preset. */
+/** Encoder settings behind each documented quality preset. */
 object AudioQualityPreset {
     fun sampleRate(quality: String?): Int = when (quality?.lowercase()) {
         "low" -> 16000
@@ -11,6 +11,12 @@ object AudioQualityPreset {
     fun channels(quality: String?): Int = when (quality?.lowercase()) {
         "high" -> 2
         else -> 1
+    }
+
+    /** Kept within what AAC allows at each sample rate: 16 kHz mono tops out at 48 kbps. */
+    fun bitRate(quality: String?): Int = when (quality?.lowercase()) {
+        "low" -> 32_000
+        else -> 128_000
     }
 }
 

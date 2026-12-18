@@ -8,6 +8,8 @@ const COMMANDS: &[&str] = &[
     "get_channels",
     "check_permission",
     "request_permission",
+    "register_listener",
+    "remove_listener",
 ];
 
 fn main() {

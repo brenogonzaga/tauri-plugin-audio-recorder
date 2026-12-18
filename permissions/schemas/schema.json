@@ -355,6 +355,30 @@
           "markdownDescription": "Denies the pause_recording command without any pre-configured scope."
         },
         {
+          "description": "Enables the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-listener",
+          "markdownDescription": "Enables the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-listener",
+          "markdownDescription": "Denies the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-listener",
+          "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-listener",
+          "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
           "description": "Enables the request_permission command without any pre-configured scope.",
           "type": "string",
           "const": "allow-request-permission",
@@ -403,10 +427,10 @@
           "markdownDescription": "Denies the stop_recording command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Audio Recorder plugin - allows all audio recording operations\n#### This default permission set includes:\n\n- `allow-start-recording`\n- `allow-stop-recording`\n- `allow-pause-recording`\n- `allow-resume-recording`\n- `allow-get-status`\n- `allow-get-devices`\n- `allow-get-channels`\n- `allow-check-permission`\n- `allow-request-permission`",
+          "description": "Default permissions for the Audio Recorder plugin - allows all audio recording operations\n#### This default permission set includes:\n\n- `allow-start-recording`\n- `allow-stop-recording`\n- `allow-pause-recording`\n- `allow-resume-recording`\n- `allow-get-status`\n- `allow-get-devices`\n- `allow-get-channels`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the Audio Recorder plugin - allows all audio recording operations\n#### This default permission set includes:\n\n- `allow-start-recording`\n- `allow-stop-recording`\n- `allow-pause-recording`\n- `allow-resume-recording`\n- `allow-get-status`\n- `allow-get-devices`\n- `allow-get-channels`\n- `allow-check-permission`\n- `allow-request-permission`"
+          "markdownDescription": "Default permissions for the Audio Recorder plugin - allows all audio recording operations\n#### This default permission set includes:\n\n- `allow-start-recording`\n- `allow-stop-recording`\n- `allow-pause-recording`\n- `allow-resume-recording`\n- `allow-get-status`\n- `allow-get-devices`\n- `allow-get-channels`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-register-listener`\n- `allow-remove-listener`"
         }
       ]
     }

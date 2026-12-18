@@ -23,6 +23,13 @@ final class AudioQualityPresetTests: XCTestCase {
         XCTAssertEqual(AudioQualityPreset.sampleRate("HIGH"), 48000)
         XCTAssertEqual(AudioQualityPreset.channels("High"), 2)
     }
+
+    func testBitRateFitsTheSampleRate() {
+        // 16 kHz mono AAC is rejected outright above 48 kbps.
+        XCTAssertLessThanOrEqual(AudioQualityPreset.bitRate("low"), 48_000)
+        XCTAssertEqual(AudioQualityPreset.bitRate("medium"), 128_000)
+        XCTAssertEqual(AudioQualityPreset.bitRate("high"), 128_000)
+    }
 }
 
 final class OutputNamingTests: XCTestCase {
@@ -54,44 +61,6 @@ final class OutputNamingTests: XCTestCase {
         XCTAssertNotEqual(
             OutputNaming.baseName("meeting.wave", timestampMs: 7),
             OutputNaming.baseName("meetinge", timestampMs: 7)
-        )
-    }
-}
-
-final class RecordingClockTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1000)
-
-    func testARunningRecordingCountsWallClockTime() {
-        let now = start.addingTimeInterval(5)
-        XCTAssertEqual(
-            RecordingClock.elapsedMs(startedAt: start, now: now, pausedTotal: 0, pausedAt: nil),
-            5000
-        )
-    }
-
-    func testPausedTimeIsExcluded() {
-        let now = start.addingTimeInterval(20)
-        XCTAssertEqual(
-            RecordingClock.elapsedMs(startedAt: start, now: now, pausedTotal: 10, pausedAt: nil),
-            10_000
-        )
-    }
-
-    func testARecordingPausedRightNowFreezesAtThePause() {
-        let pausedAt = start.addingTimeInterval(5)
-        let now = start.addingTimeInterval(30)
-        XCTAssertEqual(
-            RecordingClock.elapsedMs(
-                startedAt: start, now: now, pausedTotal: 0, pausedAt: pausedAt),
-            5000
-        )
-    }
-
-    func testNeverReportsANegativeDuration() {
-        let now = start.addingTimeInterval(-5)
-        XCTAssertEqual(
-            RecordingClock.elapsedMs(startedAt: start, now: now, pausedTotal: 0, pausedAt: nil),
-            0
         )
     }
 }

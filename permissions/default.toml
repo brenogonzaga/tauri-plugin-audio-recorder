@@ -12,4 +12,6 @@ permissions = [
     "allow-get-channels",
     "allow-check-permission",
     "allow-request-permission",
+    "allow-register-listener",
+    "allow-remove-listener",
 ]

@@ -13,6 +13,8 @@ Default permissions for the Audio Recorder plugin - allows all audio recording o
 - `allow-get-channels`
 - `allow-check-permission`
 - `allow-request-permission`
+- `allow-register-listener`
+- `allow-remove-listener`
 
 ## Permission Table
 
@@ -149,6 +151,58 @@ Enables the pause_recording command without any pre-configured scope.
 <td>
 
 Denies the pause_recording command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audio-recorder:allow-register-listener`
+
+</td>
+<td>
+
+Enables the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audio-recorder:deny-register-listener`
+
+</td>
+<td>
+
+Denies the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audio-recorder:allow-remove-listener`
+
+</td>
+<td>
+
+Enables the remove_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audio-recorder:deny-remove-listener`
+
+</td>
+<td>
+
+Denies the remove_listener command without any pre-configured scope.
 
 </td>
 </tr>
