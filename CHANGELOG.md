@@ -63,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Android/iOS: quality presets (`low`/`medium`/`high`) were computed but never applied to the actual encoder** — every recording was captured at 44.1kHz mono regardless of the requested quality, while `RecordingResult` falsely reported the requested values.
 - **Android: `requestPermission()` didn't wait for the user** — it resolved after a fixed 500ms guess instead of the actual dialog result. Now uses Tauri's own permission-callback mechanism (`requestPermissionForAlias`/`@PermissionCallback`), which the plugin wasn't using despite it already being available.
 - **Android: `checkPermission()`'s `canRequest` was effectively always `true`**, including after a permanent denial, due to inverted boolean logic.
+- **Android: recording stopped working after the activity was recreated**, by a change of font size or display size for instance, and the second time the app crashed. A recording in progress now carries on through it.
 - **Android: `MediaRecorder` was leaked (never `.release()`d) on every start/stop error path.**
 - **Android: an exception during the `maxDuration` auto-stop could crash the app** (uncaught inside a `Handler` callback).
 - **iOS: recordings were saved with a `.aac` extension instead of `.m4a`**, inconsistent with Android and the documented mobile output format (same underlying encoding either way).

@@ -19,7 +19,6 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
@@ -99,22 +98,13 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
 
     // ---------------------------------------------------------------- commands
 
-    /** Queues a command body, failing cleanly once the plugin is torn down. */
-    private fun onWorker(invoke: Invoke, body: () -> Unit) {
-        try {
-            worker.execute(body)
-        } catch (e: RejectedExecutionException) {
-            invoke.reject("The recorder is shutting down", ErrorCodes.RECORDING_ERROR)
-        }
-    }
-
     @Command
     fun startRecording(invoke: Invoke) {
         val config = invoke.parseArgs(RecordingConfigArgs::class.java)
-        onWorker(invoke) {
+        worker.execute {
             if (isRecording) {
                 invoke.reject("Already recording", ErrorCodes.ALREADY_RECORDING)
-                return@onWorker
+                return@execute
             }
             if (!isMicrophoneGranted()) {
                 // Deliberately does not prompt: the dialog belongs to a user
@@ -124,7 +114,7 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
                     "Microphone permission required — call requestPermission() first",
                     ErrorCodes.PERMISSION_DENIED
                 )
-                return@onWorker
+                return@execute
             }
 
             try {
@@ -255,7 +245,7 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun stopRecording(invoke: Invoke) {
-        onWorker(invoke) {
+        worker.execute {
             if (!isRecording) {
                 val settle = uncollected
                 uncollected = null
@@ -264,7 +254,7 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
                 } else {
                     invoke.reject("Not recording", ErrorCodes.NOT_RECORDING)
                 }
-                return@onWorker
+                return@execute
             }
 
             try {
@@ -330,23 +320,23 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
 
     /** Idempotent, like the desktop implementation. */
     private fun setPaused(invoke: Invoke, paused: Boolean) {
-        onWorker(invoke) {
+        worker.execute {
             val recorder = mediaRecorder
             if (!isRecording || recorder == null) {
                 invoke.reject("Not recording", ErrorCodes.NOT_RECORDING)
-                return@onWorker
+                return@execute
             }
             val pausedAt = pauseStartTime
             if (paused == (pausedAt != null)) {
                 invoke.resolve()
-                return@onWorker
+                return@execute
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
                 invoke.reject(
                     "Pause and resume require Android 7.0 (API 24) or newer",
                     ErrorCodes.NOT_SUPPORTED
                 )
-                return@onWorker
+                return@execute
             }
 
             try {
@@ -373,12 +363,12 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun getStatus(invoke: Invoke) {
-        onWorker(invoke) { invoke.resolve(statusObject()) }
+        worker.execute { invoke.resolve(statusObject()) }
     }
 
     @Command
     fun getDevices(invoke: Invoke) {
-        onWorker(invoke) {
+        worker.execute {
             val devices = JSArray()
             for (input in AudioInputs.list(activity)) {
                 devices.put(JSObject().apply {
@@ -437,10 +427,13 @@ class AudioRecorderPlugin(private val activity: Activity) : Plugin(activity) {
         mediaRecorder = null
     }
 
+    /**
+     * The plugin outlives its activity: a recreated one, after a font size
+     * change say, keeps recording, and the worker must stay up for the next one.
+     */
     override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
-        // Finalizes a recording in progress; without `stop()` an MPEG-4 file
-        // never gets its index and cannot be played.
+        if (activity.isChangingConfigurations) return
+        // Without `stop()` an MPEG-4 file never gets its index and cannot be played.
         worker.execute { if (isRecording) runCatching { stopInternal() } }
-        worker.shutdown()
     }
 }
