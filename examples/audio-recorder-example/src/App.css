@@ -38,6 +38,16 @@ body {
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
 }
 
+/* Keeps scrolled content from showing through the status bar. */
+.page::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: env(safe-area-inset-top);
+  background: var(--surface);
+}
+
 /* Header */
 .header {
   background: var(--surface);
