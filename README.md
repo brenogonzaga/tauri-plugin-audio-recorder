@@ -1,5 +1,6 @@
 # Tauri Plugin Audio Recorder
 
+[![CI](https://img.shields.io/github/actions/workflow/status/brenogonzaga/tauri-plugin-audio-recorder/ci.yml?branch=main&style=flat-square&logo=github&label=CI)](https://github.com/brenogonzaga/tauri-plugin-audio-recorder/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/tauri-plugin-audio-recorder?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-audio-recorder)
 [![npm](https://img.shields.io/npm/v/tauri-plugin-audio-recorder-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-audio-recorder-api)
 [![Documentation](https://img.shields.io/docsrs/tauri-plugin-audio-recorder?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-audio-recorder)
